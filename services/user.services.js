@@ -239,8 +239,67 @@ const deactivateUserService = async (id, body, actor, ipAddress) => {
   });
 };
 
+// ---------- reactivate ----------
+
+// Undoes a deactivation: the user can log in again with their existing
+// password, and their open work drops off the needs-reassigning list.
+// Logs USER_REACTIVATED. `reason` is optional.
+const reactivateUserService = async (id, body, actor, ipAddress) => {
+  const userId = parseUserId(id);
+  const reason = parseReason(body.reason);
+
+  return withTransaction(async (client) => {
+    const { rows } = await client.query(
+      `SELECT u.user_id, u.email, u.first_name, u.last_name, u.is_active, u.discontinued_at,
+              r.role_name
+         FROM s_user u
+         LEFT JOIN role r ON r.role_id = u.user_role_type_id
+        WHERE u.user_id = $1
+        FOR UPDATE OF u`,
+      [userId],
+    );
+    const user = rows[0];
+    if (!user) throw httpError(404, "NOT_FOUND", `User ${userId} not found`);
+    if (user.is_active === 1 && !user.discontinued_at) {
+      throw httpError(409, "USER_ALREADY_ACTIVE", `User ${userId} is already active`);
+    }
+
+    await client.query(
+      `UPDATE s_user
+          SET is_active = 1, discontinued_at = NULL, discontinued_by = NULL,
+              updated_by = $1, updation_timestamp = NOW()
+        WHERE user_id = $2`,
+      [actor, userId],
+    );
+
+    await writeUserAuditLog(client, {
+      performedBy: actor,
+      userId,
+      actionType: ACTIONS.USER_REACTIVATED,
+      fieldChanged: "is_active",
+      oldValue: String(user.is_active ?? 0),
+      newValue: "1",
+      reason,
+      ipAddress,
+    });
+
+    return {
+      userId,
+      email: user.email,
+      name: fullName(user),
+      role: user.role_name,
+      isActive: true,
+      reactivatedBy: actor,
+      message:
+        "User can log in again with their existing password. " +
+        "Consider resetting it if they were away a long time.",
+    };
+  });
+};
+
 module.exports = {
   listNeedsReassigningService,
   resetPasswordService,
   deactivateUserService,
+  reactivateUserService,
 };

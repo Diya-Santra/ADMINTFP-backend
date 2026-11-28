@@ -2,6 +2,7 @@ const {
   listNeedsReassigningService,
   resetPasswordService,
   deactivateUserService,
+  reactivateUserService,
 } = require("../services/user.services");
 
 // Who made the change, stored in updated_by / discontinued_by / system_log.
@@ -38,4 +39,9 @@ const deactivate = handle((req) =>
   deactivateUserService(req.params.id, req.body || {}, actorOf(req), req.ip),
 );
 
-module.exports = { needsReassigning, resetPassword, deactivate };
+// Body is optional: with no body (or no JSON), req.body is undefined -> {}.
+const reactivate = handle((req) =>
+  reactivateUserService(req.params.id, req.body || {}, actorOf(req), req.ip),
+);
+
+module.exports = { needsReassigning, resetPassword, deactivate, reactivate };
