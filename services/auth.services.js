@@ -102,6 +102,68 @@ const mustChangePasswordService = async (userId) => {
 
 // Logged-in user changes their own password (needed after an Admin reset).
 // The current password is asked again so an unattended session can't do it.
+// const changePasswordService = async (
+//   userId,
+//   { currentPassword, newPassword } = {},
+//   actor,
+//   ipAddress,
+// ) => {
+//   if (typeof currentPassword !== "string" || !currentPassword) {
+//     throw authError(400, "VALIDATION_ERROR", "Current password is required");
+//   }
+//   validateNewPassword(newPassword);
+//   if (newPassword === currentPassword) {
+//     throw authError(
+//       400,
+//       "VALIDATION_ERROR",
+//       "New password must be different from the current one",
+//     );
+//   }
+
+//   return withTransaction(async (client) => {
+//     const { rows } = await client.query(
+//       `SELECT password_hash FROM s_user
+//         WHERE user_id = $1 AND is_active = 1 AND discontinued_at IS NULL
+//         FOR UPDATE`,
+//       [userId],
+//     );
+//     if (!rows.length) {
+//       throw authError(401, "INVALID_TOKEN", "Invalid or expired token");
+//     }
+
+//     if (
+//       !rows[0].password_hash ||
+//       !(await bcrypt.compare(currentPassword, rows[0].password_hash))
+//     ) {
+//       throw authError(
+//         400,
+//         "INVALID_CURRENT_PASSWORD",
+//         "Current password is incorrect",
+//       );
+//     }
+
+//     await client.query(
+//       `UPDATE s_user
+//           SET password_hash = ${hashSql("$1")},
+//               updated_by = $2, updation_timestamp = NOW()
+//         WHERE user_id = $3`,
+//       [newPassword, actor, userId],
+//     );
+
+//     await writeUserAuditLog(client, {
+//       performedBy: actor,
+//       userId,
+//       actionType: ACTIONS.PASSWORD_CHANGED,
+//       fieldChanged: "password_hash",
+//       ipAddress,
+//     });
+
+//     return {
+//       mustChangePassword: false,
+//       message: "Password changed successfully",
+//     };
+//   });
+// };
 const changePasswordService = async (
   userId,
   { currentPassword, newPassword } = {},
@@ -113,27 +175,80 @@ const changePasswordService = async (
   }
   validateNewPassword(newPassword);
   if (newPassword === currentPassword) {
-    throw authError(400, "VALIDATION_ERROR", "New password must be different from the current one");
+    throw authError(
+      400,
+      "VALIDATION_ERROR",
+      "New password must be different from the current one",
+    );
   }
 
   return withTransaction(async (client) => {
-    const { rows } = await client.query(
-      `SELECT password_hash FROM s_user
-        WHERE user_id = $1 AND is_active = 1 AND discontinued_at IS NULL
-        FOR UPDATE`,
-      [userId],
+    // ---------- TEMP DEBUG START ----------
+    console.log("[CHANGE_PWD] userId:", userId, "type:", typeof userId);
+    console.log(
+      "[CHANGE_PWD] currentPassword length:",
+      currentPassword.length,
+      "| has leading/trailing space:",
+      currentPassword !== currentPassword.trim(),
     );
+
+    const dbg = await client.query(
+      `SELECT user_id,
+              is_active,
+              discontinued_at,
+              LEFT(password_hash, 7) AS prefix,
+              LENGTH(password_hash)  AS len,
+              (password_hash = crypt($2, password_hash)) AS crypt_ok
+         FROM s_user
+        WHERE user_id = $1`,
+      [userId, currentPassword],
+    );
+    console.log("[CHANGE_PWD] DEBUG ROW:", dbg.rows);
+
+    if (dbg.rows.length) {
+      const full = await client.query(
+        `SELECT password_hash FROM s_user WHERE user_id = $1`,
+        [userId],
+      );
+      try {
+        console.log(
+          "[CHANGE_PWD] bcrypt.compare:",
+          await bcrypt.compare(currentPassword, full.rows[0].password_hash),
+        );
+      } catch (e) {
+        console.log("[CHANGE_PWD] bcrypt.compare error:", e.message);
+      }
+    }
+    // ---------- TEMP DEBUG END ----------
+
+    const { rows } = await client.query(
+      `SELECT (password_hash IS NOT NULL
+               AND password_hash = crypt($2, password_hash)) AS valid
+         FROM s_user
+        WHERE user_id = $1
+          AND is_active = 1
+          AND discontinued_at IS NULL
+        FOR UPDATE`,
+      [userId, currentPassword],
+    );
+
     if (!rows.length) {
       throw authError(401, "INVALID_TOKEN", "Invalid or expired token");
     }
-    if (!rows[0].password_hash || !(await bcrypt.compare(currentPassword, rows[0].password_hash))) {
-      throw authError(400, "INVALID_CURRENT_PASSWORD", "Current password is incorrect");
+
+    if (!rows[0].valid) {
+      throw authError(
+        400,
+        "INVALID_CURRENT_PASSWORD",
+        "Current password is incorrect",
+      );
     }
 
     await client.query(
       `UPDATE s_user
           SET password_hash = ${hashSql("$1")},
-              updated_by = $2, updation_timestamp = NOW()
+              updated_by = $2,
+              updation_timestamp = NOW()
         WHERE user_id = $3`,
       [newPassword, actor, userId],
     );
@@ -146,7 +261,10 @@ const changePasswordService = async (
       ipAddress,
     });
 
-    return { mustChangePassword: false, message: "Password changed successfully" };
+    return {
+      mustChangePassword: false,
+      message: "Password changed successfully",
+    };
   });
 };
 

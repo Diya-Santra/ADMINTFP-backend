@@ -1,8 +1,13 @@
-const { loginService, changePasswordService } = require("../services/auth.services");
+const {
+  loginService,
+  changePasswordService,
+} = require("../services/auth.services");
 
 const login = async (req, res, next) => {
   try {
-    const { token, user, mustChangePassword } = await loginService(req.body || {});
+    const { token, user, mustChangePassword } = await loginService(
+      req.body || {},
+    );
 
     return res.status(200).json({
       success: true,
@@ -44,6 +49,8 @@ const changePassword = async (req, res, next) => {
       req.user.email || String(req.user.userId),
       req.ip,
     );
+    console.log("SENDING PASSWORD TO RESET:", data);
+
     return res.status(200).json({ success: true, data });
   } catch (error) {
     if (error.statusCode) {
