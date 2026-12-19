@@ -10,6 +10,8 @@ const { db, getPool } = require("./config/db");
 
 const authRoutes = require("./routes/auth");
 const caseStatusRoutes = require("./routes/caseStatus");
+const taskTemplateRoutes = require("./routes/taskTemplate");
+const roleRoutes = require("./routes/role");
 const pricingRoutes = require("./routes/pricing");
 const userRoutes = require("./routes/users");
 
@@ -146,6 +148,8 @@ app.get("/metrics", async (req, res) => {
 
 app.use("/api/auth", authRoutes);
 app.use("/api/admin/case-statuses", caseStatusRoutes);
+app.use("/api/admin/task-templates", taskTemplateRoutes);
+app.use("/api/admin/roles", roleRoutes);
 app.use("/api/admin/pricing", pricingRoutes);
 app.use("/api/admin/users", userRoutes);
 
