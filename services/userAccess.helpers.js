@@ -1,5 +1,7 @@
 const crypto = require("crypto");
 const { getPool } = require("../config/db");
+const { httpError } = require("./errors");
+const { writeAuditLog } = require("./audit.helpers");
 
 // Audit actions written to system_log for staff accounts (table_name = 's_user').
 const ACTIONS = {
@@ -16,13 +18,6 @@ const MAX_PASSWORD_BYTES = 72; // bcrypt ignores anything after 72 bytes
 // SQL that bcrypt-hashes a parameter inside the database (pgcrypto). Same
 // format and cost ($2a$10$) as the existing hashes, so login keeps working.
 const hashSql = (param) => `extensions.crypt(${param}, extensions.gen_salt('bf', 10))`;
-
-const httpError = (statusCode, error, message) => {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.error = error;
-  return err;
-};
 
 const pool = () => {
   const p = getPool();
@@ -45,10 +40,10 @@ const withTransaction = async (fn) => {
   }
 };
 
-const parseUserId = (id) => {
+const parseUserId = (id, field = "id") => {
   const n = Number(id);
   if (!Number.isInteger(n) || n <= 0 || n > 2147483647) {
-    throw httpError(400, "VALIDATION_ERROR", "User id must be a positive integer");
+    throw httpError(400, "VALIDATION_ERROR", "User id must be a positive integer", field);
   }
   return n;
 };
@@ -56,11 +51,16 @@ const parseUserId = (id) => {
 const parseReason = (reason) => {
   if (reason === undefined || reason === null || reason === "") return null;
   if (typeof reason !== "string") {
-    throw httpError(400, "VALIDATION_ERROR", "Reason must be a string");
+    throw httpError(400, "VALIDATION_ERROR", "Reason must be a string", "reason");
   }
   const clean = reason.trim();
   if (clean.length > MAX_REASON) {
-    throw httpError(400, "VALIDATION_ERROR", `Reason must be at most ${MAX_REASON} characters`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Reason must be at most ${MAX_REASON} characters`,
+      "reason",
+    );
   }
   return clean || null;
 };
@@ -71,16 +71,23 @@ const validateNewPassword = (password) => {
       400,
       "VALIDATION_ERROR",
       `New password must be at least ${MIN_PASSWORD} characters`,
+      "newPassword",
     );
   }
   if (Buffer.byteLength(password, "utf8") > MAX_PASSWORD_BYTES) {
-    throw httpError(400, "VALIDATION_ERROR", "New password is too long (max 72 bytes)");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "New password is too long (max 72 bytes)",
+      "newPassword",
+    );
   }
   if (!/[a-z]/i.test(password) || !/\d/.test(password)) {
     throw httpError(
       400,
       "VALIDATION_ERROR",
       "New password must contain at least one letter and one number",
+      "newPassword",
     );
   }
 };
@@ -107,24 +114,28 @@ const generateTempPassword = (length = 12) => {
 // One audit row per action. Never pass a password (plain or hashed) here.
 const writeUserAuditLog = (
   client,
-  { performedBy, userId, actionType, fieldChanged, oldValue = null, newValue = null, reason = null, ipAddress = null },
+  {
+    performedBy,
+    userId,
+    actionType,
+    fieldChanged = null,
+    oldValue = null,
+    newValue = null,
+    reason = null,
+    ipAddress = null,
+  },
 ) =>
-  client.query(
-    `INSERT INTO system_log
-       (performed_by, table_name, record_id, action_type, field_changed,
-        old_value, new_value, reason, ip_address)
-     VALUES ($1, 's_user', $2, $3, $4, $5, $6, $7, $8)`,
-    [
-      String(performedBy).slice(0, 100),
-      userId,
-      actionType,
-      fieldChanged,
-      oldValue,
-      newValue,
-      reason,
-      ipAddress ? String(ipAddress).slice(0, 45) : null,
-    ],
-  );
+  writeAuditLog(client, {
+    performedBy,
+    tableName: "s_user",
+    recordId: userId,
+    actionType,
+    fieldChanged,
+    oldValue,
+    newValue,
+    reason,
+    ipAddress,
+  });
 
 module.exports = {
   ACTIONS,

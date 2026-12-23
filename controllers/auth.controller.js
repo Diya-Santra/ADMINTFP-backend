@@ -16,6 +16,7 @@ const login = async (req, res, next) => {
         success: false,
         error: error.error,
         message: error.message,
+        fields: error.fields,
       });
     }
 
@@ -51,6 +52,7 @@ const changePassword = async (req, res, next) => {
         success: false,
         error: error.error,
         message: error.message,
+        fields: error.fields,
       });
     }
     return next(error);

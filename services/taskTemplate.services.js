@@ -1,5 +1,7 @@
 const { getPool } = require("../config/db");
 const { findActiveRoleName } = require("./role.services");
+const { httpError } = require("./errors");
+const { writeAuditLog, writeCreateLog, writeChangeLogs } = require("./audit.helpers");
 
 // Columns returned to the admin UI. The linked state is the first case_status
 // row pointing at this template, so two states never duplicate a template.
@@ -19,17 +21,10 @@ const SELECT_TEMPLATE = `
 const MAX_LABEL = 100;
 const MAX_CODE = 50;
 
-const statusError = (statusCode, error, message) => {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.error = error;
-  return err;
-};
-
 const pool = () => {
   const p = getPool();
   if (!p) {
-    throw statusError(503, "DB_UNAVAILABLE", "Database is not connected");
+    throw httpError(503, "DB_UNAVAILABLE", "Database is not connected");
   }
   return p;
 };
@@ -57,36 +52,47 @@ const toTaskTemplate = (row) => ({
 
 const parseId = (id) => {
   const n = Number(id);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw statusError(400, "VALIDATION_ERROR", "Template id must be a positive integer");
+  if (!Number.isInteger(n) || n <= 0 || n > 2147483647) {
+    throw httpError(400, "VALIDATION_ERROR", "Template id must be a positive integer", "id");
   }
   return n;
 };
 
 const parseLabel = (label) => {
   if (typeof label !== "string" || !label.trim()) {
-    throw statusError(400, "VALIDATION_ERROR", "Label is required");
+    throw httpError(400, "VALIDATION_ERROR", "Label is required", "label");
   }
   const clean = label.trim().replace(/\s+/g, " ");
   if (clean.length > MAX_LABEL) {
-    throw statusError(400, "VALIDATION_ERROR", `Label must be at most ${MAX_LABEL} characters`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Label must be at most ${MAX_LABEL} characters`,
+      "label",
+    );
   }
   return clean;
 };
 
 const parseCode = (code) => {
   if (typeof code !== "string" || !code.trim()) {
-    throw statusError(400, "VALIDATION_ERROR", "Code is required");
+    throw httpError(400, "VALIDATION_ERROR", "Code is required", "code");
   }
   if (!/^[A-Za-z0-9_]+$/.test(code)) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Code must contain only letters, digits and underscores",
+      "code",
     );
   }
   if (code.length > MAX_CODE) {
-    throw statusError(400, "VALIDATION_ERROR", `Code must be at most ${MAX_CODE} characters`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Code must be at most ${MAX_CODE} characters`,
+      "code",
+    );
   }
   return code;
 };
@@ -94,7 +100,7 @@ const parseCode = (code) => {
 const parseDescription = (value) => {
   if (value === null) return null;
   if (typeof value !== "string") {
-    throw statusError(400, "VALIDATION_ERROR", "Description must be a string");
+    throw httpError(400, "VALIDATION_ERROR", "Description must be a string", "description");
   }
   return value.trim() || null;
 };
@@ -102,25 +108,35 @@ const parseDescription = (value) => {
 const parseStateId = (value) => {
   if (value === null) return null;
   if (typeof value === "boolean") {
-    throw statusError(400, "VALIDATION_ERROR", "stateId must be a positive integer or null");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "stateId must be a positive integer or null",
+      "stateId",
+    );
   }
   const n = Number(value);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw statusError(400, "VALIDATION_ERROR", "stateId must be a positive integer or null");
+  if (!Number.isInteger(n) || n <= 0 || n > 2147483647) {
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "stateId must be a positive integer or null",
+      "stateId",
+    );
   }
   return n;
 };
 
 const parseIsActive = (value) => {
   if (typeof value !== "boolean") {
-    throw statusError(400, "VALIDATION_ERROR", "isActive must be true or false");
+    throw httpError(400, "VALIDATION_ERROR", "isActive must be true or false", "isActive");
   }
   return value;
 };
 
 const parseRoleInput = (value) => {
   if (typeof value !== "string" || !value.trim()) {
-    throw statusError(400, "VALIDATION_ERROR", "Role is required");
+    throw httpError(400, "VALIDATION_ERROR", "Role is required", "role");
   }
   return value.trim();
 };
@@ -128,7 +144,7 @@ const parseRoleInput = (value) => {
 const resolveActiveRole = async (client, name) => {
   const canonical = await findActiveRoleName(client, name);
   if (!canonical) {
-    throw statusError(400, "VALIDATION_ERROR", `Role ${name} does not exist`);
+    throw httpError(400, "VALIDATION_ERROR", `Role ${name} does not exist`, "role");
   }
   return canonical;
 };
@@ -144,7 +160,12 @@ const assertLabelFree = async (client, label, exceptId = null) => {
     [label, exceptId],
   );
   if (rows.length) {
-    throw statusError(409, "DUPLICATE_LABEL", `A task template named "${label}" already exists`);
+    throw httpError(
+      409,
+      "DUPLICATE_LABEL",
+      `A task template named "${label}" already exists`,
+      "label",
+    );
   }
 };
 
@@ -154,7 +175,12 @@ const assertCodeFree = async (client, code) => {
     [code],
   );
   if (rows.length) {
-    throw statusError(409, "DUPLICATE_CODE", `A task template with code "${code}" already exists`);
+    throw httpError(
+      409,
+      "DUPLICATE_CODE",
+      `A task template with code "${code}" already exists`,
+      "code",
+    );
   }
 };
 
@@ -162,9 +188,19 @@ const assertCodeFree = async (client, code) => {
 const mapUniqueViolation = (err) => {
   if (err.code === "23505") {
     if (/code/i.test(err.constraint || "")) {
-      return statusError(409, "DUPLICATE_CODE", "A task template with this code already exists");
+      return httpError(
+        409,
+        "DUPLICATE_CODE",
+        "A task template with this code already exists",
+        "code",
+      );
     }
-    return statusError(409, "DUPLICATE_LABEL", "A task template with this name already exists");
+    return httpError(
+      409,
+      "DUPLICATE_LABEL",
+      "A task template with this name already exists",
+      "label",
+    );
   }
   return err;
 };
@@ -187,20 +223,57 @@ const withTransaction = async (fn) => {
 const fetchOne = async (client, id) => {
   const { rows } = await client.query(`${SELECT_TEMPLATE} WHERE t.task_type_id = $1`, [id]);
   if (!rows.length) {
-    throw statusError(404, "NOT_FOUND", `Task template ${id} not found`);
+    throw httpError(404, "NOT_FOUND", `Task template ${id} not found`);
   }
   return toTaskTemplate(rows[0]);
 };
 
 const lockOne = async (client, id) => {
   const { rows } = await client.query(
-    "SELECT task_type_id, is_active FROM s_task WHERE task_type_id = $1 FOR UPDATE",
+    `SELECT task_type_id, task_type_code, label, description, role_required, is_active
+       FROM s_task
+      WHERE task_type_id = $1
+      FOR UPDATE`,
     [id],
   );
   if (!rows.length) {
-    throw statusError(404, "NOT_FOUND", `Task template ${id} not found`);
+    throw httpError(404, "NOT_FOUND", `Task template ${id} not found`);
   }
   return rows[0];
+};
+
+const lockLinkedStates = async (client, templateId, stateId = null) => {
+  const { rows } = await client.query(
+    `SELECT status_id, task_type_id, triggers_task
+       FROM case_status
+      WHERE task_type_id = $1 OR status_id = $2
+      ORDER BY status_id
+      FOR UPDATE`,
+    [templateId, stateId],
+  );
+  return rows;
+};
+
+const logStateChanges = async (client, oldStates, actor, ipAddress) => {
+  for (const oldState of oldStates) {
+    const { rows } = await client.query(
+      `SELECT status_id, task_type_id, triggers_task
+         FROM case_status
+        WHERE status_id = $1`,
+      [oldState.status_id],
+    );
+    if (!rows.length) continue;
+    await writeChangeLogs(client, {
+      performedBy: actor,
+      tableName: "case_status",
+      recordId: oldState.status_id,
+      actionType: "UPDATE",
+      oldRow: oldState,
+      newRow: rows[0],
+      fields: ["task_type_id", "triggers_task"],
+      ipAddress,
+    });
+  }
 };
 
 // Lock the case state and check it can be linked to this template.
@@ -213,14 +286,24 @@ const lockStateForLink = async (client, stateId, templateId) => {
     [stateId],
   );
   if (!rows.length) {
-    throw statusError(400, "VALIDATION_ERROR", `Case state ${stateId} does not exist`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Case state ${stateId} does not exist`,
+      "stateId",
+    );
   }
   const state = rows[0];
   if (state.is_active !== 1) {
-    throw statusError(400, "VALIDATION_ERROR", `Case state ${stateId} is inactive`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Case state ${stateId} is inactive`,
+      "stateId",
+    );
   }
   if (state.task_type_id !== null && state.task_type_id !== templateId) {
-    throw statusError(
+    throw httpError(
       409,
       "STATE_TAKEN",
       `Case state ${stateId} already creates task template ${state.task_type_id}`,
@@ -231,10 +314,11 @@ const lockStateForLink = async (client, stateId, templateId) => {
 
 // Link a state to a template: clear old links of this template, then set the
 // new one (or clear all when stateId is null). `undefined` means leave alone.
-const linkState = async (client, templateId, stateId, isActive, actor) => {
+const linkState = async (client, templateId, stateId, isActive, actor, ipAddress) => {
   if (stateId === undefined) return;
 
   if (stateId === null) {
+    const oldStates = await lockLinkedStates(client, templateId, null);
     await client.query(
       `UPDATE case_status
           SET task_type_id = NULL, triggers_task = 0,
@@ -242,10 +326,12 @@ const linkState = async (client, templateId, stateId, isActive, actor) => {
         WHERE task_type_id = $2`,
       [actor, templateId],
     );
+    await logStateChanges(client, oldStates, actor, ipAddress);
     return;
   }
 
   await lockStateForLink(client, stateId, templateId);
+  const oldStates = await lockLinkedStates(client, templateId, stateId);
 
   await client.query(
     `UPDATE case_status
@@ -262,6 +348,7 @@ const linkState = async (client, templateId, stateId, isActive, actor) => {
       WHERE status_id = $4`,
     [templateId, isActive ? 1 : 0, actor, stateId],
   );
+  await logStateChanges(client, oldStates, actor, ipAddress);
 };
 
 // ---------- services ----------
@@ -284,7 +371,7 @@ const listTaskTemplatesService = async ({ active } = {}) => {
 
 const getTaskTemplateService = async (id) => fetchOne(pool(), parseId(id));
 
-const createTaskTemplateService = async (body, actor) => {
+const createTaskTemplateService = async (body, actor, ipAddress) => {
   const label = parseLabel(body.label);
   const code = parseCode(body.code);
   const description =
@@ -305,24 +392,43 @@ const createTaskTemplateService = async (body, actor) => {
       [code, label, description, role, actor],
     );
     const id = rows[0].task_type_id;
-    await linkState(client, id, stateId, true, actor);
+    await writeCreateLog(client, {
+      performedBy: actor,
+      tableName: "s_task",
+      recordId: id,
+      newRow: {
+        task_type_code: code,
+        label,
+        description,
+        role_required: role,
+        is_active: 1,
+      },
+      ipAddress,
+    });
+    await linkState(client, id, stateId, true, actor, ipAddress);
     return fetchOne(client, id);
   });
 };
 
 // Rename, change description, change role or relink state. The code is the
 // stable key other code relies on, so it cannot be changed here.
-const updateTaskTemplateService = async (id, body, actor) => {
+const updateTaskTemplateService = async (id, body, actor, ipAddress) => {
   const templateId = parseId(id);
 
   if (body.code !== undefined) {
-    throw statusError(400, "VALIDATION_ERROR", "Code cannot be changed after creation");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Code cannot be changed after creation",
+      "code",
+    );
   }
   if (body.isActive !== undefined) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Use PATCH /:id/active to activate or deactivate a template",
+      "isActive",
     );
   }
 
@@ -346,15 +452,16 @@ const updateTaskTemplateService = async (id, body, actor) => {
   const stateId = hasState ? parseStateId(body.stateId) : undefined;
 
   if (!sets.length && !hasRole && !hasState) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Nothing to update: send label, description, role or stateId",
+      "body",
     );
   }
 
   return withTransaction(async (client) => {
-    const current = await lockOne(client, templateId);
+    const oldRow = await lockOne(client, templateId);
     if (label !== undefined) await assertLabelFree(client, label, templateId);
     if (hasRole) {
       const role = await resolveActiveRole(client, roleInput);
@@ -369,14 +476,33 @@ const updateTaskTemplateService = async (id, body, actor) => {
       params,
     );
 
+    const newRow = await lockOne(client, templateId);
+    await writeChangeLogs(client, {
+      performedBy: actor,
+      tableName: "s_task",
+      recordId: templateId,
+      actionType: "UPDATE",
+      oldRow,
+      newRow,
+      fields: ["label", "description", "role_required"],
+      ipAddress,
+    });
+
     if (hasState) {
-      await linkState(client, templateId, stateId, current.is_active === 1, actor);
+      await linkState(
+        client,
+        templateId,
+        stateId,
+        oldRow.is_active === 1,
+        actor,
+        ipAddress,
+      );
     }
     return fetchOne(client, templateId);
   });
 };
 
-const setTaskTemplateActiveService = async (id, body, actor) => {
+const setTaskTemplateActiveService = async (id, body, actor, ipAddress) => {
   const templateId = parseId(id);
   const isActive = parseIsActive(body.isActive);
 
@@ -386,6 +512,8 @@ const setTaskTemplateActiveService = async (id, body, actor) => {
     if ((current.is_active === 1) === isActive) {
       return fetchOne(client, templateId); // already in that state
     }
+
+    const oldStates = await lockLinkedStates(client, templateId, null);
 
     if (!isActive) {
       await client.query(
@@ -417,6 +545,18 @@ const setTaskTemplateActiveService = async (id, body, actor) => {
         [actor, templateId],
       );
     }
+
+    await writeAuditLog(client, {
+      performedBy: actor,
+      tableName: "s_task",
+      recordId: templateId,
+      actionType: isActive ? "ACTIVATE" : "DEACTIVATE",
+      fieldChanged: "is_active",
+      oldValue: current.is_active,
+      newValue: isActive ? 1 : 0,
+      ipAddress,
+    });
+    await logStateChanges(client, oldStates, actor, ipAddress);
     return fetchOne(client, templateId);
   });
 };

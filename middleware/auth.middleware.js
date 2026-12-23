@@ -59,18 +59,18 @@ const authenticate = (allowPendingPasswordChange) => async (req, res, next) => {
 const verifyAuth = authenticate(false);
 const verifyAuthAllowPasswordChange = authenticate(true);
 
-// Use after verifyAuth. Role names come from the `role` table.
-const requireRole =
-  (...roles) =>
-  (req, res, next) => {
-    if (!req.user || !roles.includes(req.user.roleName)) {
-      return res.status(403).json({
-        success: false,
-        error: "FORBIDDEN",
-        message: "You do not have permission to perform this action",
-      });
-    }
-    return next();
-  };
+const ADMIN_ROLE_ID = 5;
 
-module.exports = { verifyAuth, verifyAuthAllowPasswordChange, requireRole };
+// Use after verifyAuth.
+const requireAdmin = (req, res, next) => {
+  if (!req.user || req.user.roleId !== ADMIN_ROLE_ID) {
+    return res.status(403).json({
+      success: false,
+      error: "FORBIDDEN",
+      message: "You do not have permission to perform this action",
+    });
+  }
+  return next();
+};
+
+module.exports = { verifyAuth, verifyAuthAllowPasswordChange, requireAdmin };

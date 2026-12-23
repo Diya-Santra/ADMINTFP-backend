@@ -8,6 +8,7 @@ const {
   validateNewPassword,
   writeUserAuditLog,
 } = require("./userAccess.helpers");
+const { httpError } = require("./errors");
 
 const JWT_SECRET =
   process.env.JWT_SECRET || "your-super-secret-jwt-key-change-in-production";
@@ -26,13 +27,6 @@ const toAuthUser = (user) => ({
   lastName: user.last_name,
 });
 
-const authError = (statusCode, error, message) => {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.error = error;
-  return err;
-};
-
 // Active users only; `filter` narrows the query to one user.
 const findActiveUser = async (filter) => {
   const { data, error } = await filter(
@@ -49,8 +43,28 @@ const findActiveUser = async (filter) => {
 
 // Login
 const loginService = async ({ email, password }) => {
-  if (!email || !password) {
-    throw authError(400, "VALIDATION_ERROR", "Email and password are required");
+  const fields = {};
+  if (email === undefined || email === null || email === "") {
+    fields.email = "Email is required";
+  } else if (typeof email !== "string") {
+    fields.email = "Email must be a string";
+  }
+  if (password === undefined || password === null || password === "") {
+    fields.password = "Password is required";
+  } else if (typeof password !== "string") {
+    fields.password = "Password must be a string";
+  }
+  if (fields.email !== undefined || fields.password !== undefined) {
+    let message = "Email and password must be strings";
+    if (
+      fields.email === "Email is required" ||
+      fields.password === "Password is required"
+    ) {
+      message = "Email and password are required";
+    }
+    const err = httpError(400, "VALIDATION_ERROR", message);
+    err.fields = fields;
+    throw err;
   }
 
   // Case-insensitive exact match: escape ilike wildcards (`_` is common in emails).
@@ -65,7 +79,7 @@ const loginService = async ({ email, password }) => {
     !user.password_hash ||
     !(await bcrypt.compare(password, user.password_hash))
   ) {
-    throw authError(401, "INVALID_CREDENTIALS", "Invalid email or password");
+    throw httpError(401, "INVALID_CREDENTIALS", "Invalid email or password");
   }
 
   const token = jwt.sign(
@@ -109,11 +123,21 @@ const changePasswordService = async (
   ipAddress,
 ) => {
   if (typeof currentPassword !== "string" || !currentPassword) {
-    throw authError(400, "VALIDATION_ERROR", "Current password is required");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Current password is required",
+      "currentPassword",
+    );
   }
   validateNewPassword(newPassword);
   if (newPassword === currentPassword) {
-    throw authError(400, "VALIDATION_ERROR", "New password must be different from the current one");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "New password must be different from the current one",
+      "newPassword",
+    );
   }
 
   return withTransaction(async (client) => {
@@ -124,10 +148,15 @@ const changePasswordService = async (
       [userId],
     );
     if (!rows.length) {
-      throw authError(401, "INVALID_TOKEN", "Invalid or expired token");
+      throw httpError(401, "INVALID_TOKEN", "Invalid or expired token");
     }
     if (!rows[0].password_hash || !(await bcrypt.compare(currentPassword, rows[0].password_hash))) {
-      throw authError(400, "INVALID_CURRENT_PASSWORD", "Current password is incorrect");
+      throw httpError(
+        400,
+        "INVALID_CURRENT_PASSWORD",
+        "Current password is incorrect",
+        "currentPassword",
+      );
     }
 
     await client.query(

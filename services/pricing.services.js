@@ -1,4 +1,6 @@
 const { getPool } = require("../config/db");
+const { httpError } = require("./errors");
+const { writeAuditLog, writeCreateLog } = require("./audit.helpers");
 
 // Fixed config per pack type. Table and column names only ever come from here,
 // never from the request, so user input can never reach the SQL text.
@@ -20,18 +22,12 @@ const PACK_TYPES = {
 };
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-
-const pricingError = (statusCode, error, message) => {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.error = error;
-  return err;
-};
+const MAX_MONEY = 99999999.99; // price columns are numeric(10,2)
 
 const pool = () => {
   const p = getPool();
   if (!p) {
-    throw pricingError(503, "DB_UNAVAILABLE", "Database is not connected");
+    throw httpError(503, "DB_UNAVAILABLE", "Database is not connected");
   }
   return p;
 };
@@ -55,15 +51,24 @@ const withTransaction = async (fn) => {
 
 const parsePackType = (packType) => {
   if (packType !== "service" && packType !== "addon") {
-    throw pricingError(400, "VALIDATION_ERROR", "packType must be service or addon");
+    throw httpError(400, "VALIDATION_ERROR", "packType must be service or addon", "packType");
   }
   return packType;
 };
 
 const parseId = (value, field) => {
   const n = Number(value);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a positive integer`);
+  let max = 2147483647;
+  if (field === "priceId") {
+    max = Number.MAX_SAFE_INTEGER;
+  }
+  if (!Number.isInteger(n) || n <= 0 || n > max) {
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `${field} must be a positive integer`,
+      field,
+    );
   }
   return n;
 };
@@ -76,30 +81,34 @@ const parseOptionalId = (value, field) => {
 // Money stays a string so pg can keep its exact numeric value (no float maths).
 const parseMoney = (value, field) => {
   if (typeof value !== "number" && typeof value !== "string") {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a number`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} must be a number`, field);
   }
 
   const number = Number(value);
   if (!Number.isFinite(number)) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a number`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} must be a number`, field);
   }
   if (number < 0) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be zero or more`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} must be zero or more`, field);
+  }
+
+  if (number > MAX_MONEY) {
+    throw httpError(400, "VALIDATION_ERROR", `${field} must be at most ${MAX_MONEY}`, field);
   }
 
   const text = String(value).trim();
   if (!/^\d+(\.\d+)?$/.test(text)) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a number`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} must be a number`, field);
   }
   if (!/^\d+(\.\d{1,2})?$/.test(text)) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must have at most 2 decimals`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} must have at most 2 decimals`, field);
   }
   return text;
 };
 
 const parseRequiredMoney = (value, field) => {
   if (value === undefined || value === null) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} is required`);
+    throw httpError(400, "VALIDATION_ERROR", `${field} is required`, field);
   }
   return parseMoney(value, field);
 };
@@ -113,18 +122,28 @@ const parseOptionalMoney = (value, field) => {
 const parseDate = (value, field) => {
   if (value === undefined || value === null || value === "") return null;
   if (typeof value !== "string" || !DATE_PATTERN.test(value)) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a real date in YYYY-MM-DD format`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `${field} must be a real date in YYYY-MM-DD format`,
+      field,
+    );
   }
   const parsed = new Date(`${value}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== value) {
-    throw pricingError(400, "VALIDATION_ERROR", `${field} must be a real date in YYYY-MM-DD format`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `${field} must be a real date in YYYY-MM-DD format`,
+      field,
+    );
   }
   return value;
 };
 
 const parseCreatePrice = (cfg, body) => {
   if (body.currencyId === undefined || body.currencyId === null) {
-    throw pricingError(400, "VALIDATION_ERROR", "currencyId is required");
+    throw httpError(400, "VALIDATION_ERROR", "currencyId is required", "currencyId");
   }
   const currencyId = parseId(body.currencyId, "currencyId");
 
@@ -139,14 +158,24 @@ const parseCreatePrice = (cfg, body) => {
   const validFrom = parseDate(body.validFrom, "validFrom");
   const validTo = parseDate(body.validTo, "validTo");
   if (validFrom !== null && validTo !== null && validFrom > validTo) {
-    throw pricingError(400, "VALIDATION_ERROR", "validFrom must be on or before validTo");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "validFrom must be on or before validTo",
+      "validFrom",
+    );
   }
 
   let servicePackId = null;
   if (cfg.hasServicePack) {
     servicePackId = parseOptionalId(body.servicePackId, "servicePackId");
   } else if (body.servicePackId !== undefined && body.servicePackId !== null) {
-    throw pricingError(400, "VALIDATION_ERROR", "servicePackId is only allowed for add-on packs");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "servicePackId is only allowed for add-on packs",
+      "servicePackId",
+    );
   }
 
   return {
@@ -168,10 +197,11 @@ const CHANGE_FIELDS = ["price", "minPrice", "upfrontPrice", "nonNegotiableAmt", 
 const assertOnlyChangeableFields = (body) => {
   for (const field of Object.keys(body)) {
     if (!CHANGE_FIELDS.includes(field)) {
-      throw pricingError(
+      throw httpError(
         400,
         "VALIDATION_ERROR",
         "Only price fields and validFrom can be changed; add a new price for a different currency or country",
+        field,
       );
     }
   }
@@ -244,7 +274,7 @@ const lockPack = async (client, cfg, packId) => {
     [packId],
   );
   if (!rows.length) {
-    throw pricingError(404, "NOT_FOUND", "Pack not found");
+    throw httpError(404, "NOT_FOUND", "Pack not found");
   }
   return rows[0];
 };
@@ -372,7 +402,7 @@ const findOverlappingPrice = async (client, cfg, key, from, to, excludeIds) => {
 const assertOverlapFree = async (client, cfg, key, from, to, excludeIds) => {
   const found = await findOverlappingPrice(client, cfg, key, from, to, excludeIds);
   if (found !== null) {
-    throw pricingError(
+    throw httpError(
       409,
       "OVERLAPPING_PRICE",
       "A price for this pack and currency already covers these dates",
@@ -388,17 +418,22 @@ const assertCurrency = async (db, currencyId) => {
     [currencyId],
   );
   if (!rows.length) {
-    throw pricingError(400, "VALIDATION_ERROR", "Currency not found in Manage Currencies");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Currency not found in Manage Currencies",
+      "currencyId",
+    );
   }
 };
 
-const assertCountry = async (db, countryId) => {
+const assertCountry = async (db, countryId, field) => {
   if (countryId === null) return;
   const { rows } = await db.query("SELECT country_id FROM country WHERE country_id = $1", [
     countryId,
   ]);
   if (!rows.length) {
-    throw pricingError(400, "VALIDATION_ERROR", `Country ${countryId} not found`);
+    throw httpError(400, "VALIDATION_ERROR", `Country ${countryId} not found`, field);
   }
 };
 
@@ -409,11 +444,30 @@ const assertServicePack = async (db, servicePackId) => {
     [servicePackId],
   );
   if (!rows.length) {
-    throw pricingError(400, "VALIDATION_ERROR", `Service pack ${servicePackId} not found`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Service pack ${servicePackId} not found`,
+      "servicePackId",
+    );
   }
 };
 
 // ---------- inserts ----------
+
+const toCreateAuditRow = (price) => ({
+  packId: price.packId,
+  servicePackId: price.servicePackId,
+  currencyId: price.currencyId,
+  price: price.price,
+  minPrice: price.minPrice,
+  upfrontPrice: price.upfrontPrice,
+  nonNegotiableAmt: price.nonNegotiableAmt,
+  applicationCountryId: price.applicationCountryId,
+  destinationCountryId: price.destinationCountryId,
+  validFrom: price.validFrom,
+  validTo: price.validTo,
+});
 
 const insertPriceRow = async (client, cfg, packType, values) => {
   const columns = [cfg.packId];
@@ -468,7 +522,7 @@ const getPricingHistoryService = async (packTypeValue, packIdValue) => {
 
   const packRow = await fetchPack(db, cfg, packId);
   if (!packRow) {
-    throw pricingError(404, "NOT_FOUND", "Pack not found");
+    throw httpError(404, "NOT_FOUND", "Pack not found");
   }
 
   const pack = toPack(packRow, packType);
@@ -476,7 +530,7 @@ const getPricingHistoryService = async (packTypeValue, packIdValue) => {
   return pack;
 };
 
-const createPriceService = async (packTypeValue, packIdValue, body, actor) => {
+const createPriceService = async (packTypeValue, packIdValue, body, actor, ipAddress) => {
   const packType = parsePackType(packTypeValue);
   const cfg = PACK_TYPES[packType];
   const packId = parseId(packIdValue, "packId");
@@ -486,8 +540,8 @@ const createPriceService = async (packTypeValue, packIdValue, body, actor) => {
 
     const input = parseCreatePrice(cfg, body);
     await assertCurrency(client, input.currencyId);
-    await assertCountry(client, input.applicationCountryId);
-    await assertCountry(client, input.destinationCountryId);
+    await assertCountry(client, input.applicationCountryId, "applicationCountryId");
+    await assertCountry(client, input.destinationCountryId, "destinationCountryId");
     if (cfg.hasServicePack) await assertServicePack(client, input.servicePackId);
 
     const key = {
@@ -499,7 +553,7 @@ const createPriceService = async (packTypeValue, packIdValue, body, actor) => {
     };
     await assertOverlapFree(client, cfg, key, input.validFrom, input.validTo, []);
 
-    return insertPriceRow(client, cfg, packType, {
+    const created = await insertPriceRow(client, cfg, packType, {
       ...key,
       price: input.price,
       minPrice: input.minPrice,
@@ -509,10 +563,25 @@ const createPriceService = async (packTypeValue, packIdValue, body, actor) => {
       validTo: input.validTo,
       createdBy: actor,
     });
+    await writeCreateLog(client, {
+      performedBy: actor,
+      tableName: cfg.priceTable,
+      recordId: created.id,
+      newRow: toCreateAuditRow(created),
+      ipAddress,
+    });
+    return created;
   });
 };
 
-const changePriceService = async (packTypeValue, packIdValue, priceIdValue, body, actor) => {
+const changePriceService = async (
+  packTypeValue,
+  packIdValue,
+  priceIdValue,
+  body,
+  actor,
+  ipAddress,
+) => {
   const packType = parsePackType(packTypeValue);
   const cfg = PACK_TYPES[packType];
   const packId = parseId(packIdValue, "packId");
@@ -547,13 +616,13 @@ const changePriceService = async (packTypeValue, packIdValue, priceIdValue, body
 
     const oldRow = rows[0];
     if (!oldRow) {
-      throw pricingError(404, "NOT_FOUND", "Price not found");
+      throw httpError(404, "NOT_FOUND", "Price not found");
     }
     if (oldRow.is_active !== 1) {
-      throw pricingError(409, "PRICE_INACTIVE", "This price is no longer active");
+      throw httpError(409, "PRICE_INACTIVE", "This price is no longer active");
     }
     if (oldRow.start_ok !== true) {
-      throw pricingError(
+      throw httpError(
         409,
         "INVALID_EFFECTIVE_DATE",
         "New price must start after the old price starts and before it ends",
@@ -601,6 +670,25 @@ const changePriceService = async (packTypeValue, packIdValue, priceIdValue, body
     ]);
 
     const closed = await fetchPriceById(client, cfg, packType, priceId);
+
+    await writeAuditLog(client, {
+      performedBy: actor,
+      tableName: cfg.priceTable,
+      recordId: priceId,
+      actionType: "UPDATE",
+      fieldChanged: "valid_to_date",
+      oldValue: oldRow.valid_to_date,
+      newValue: closed.validTo,
+      ipAddress,
+    });
+    await writeCreateLog(client, {
+      performedBy: actor,
+      tableName: cfg.priceTable,
+      recordId: created.id,
+      newRow: toCreateAuditRow(created),
+      ipAddress,
+    });
+
     return { closed, created };
   });
 };
@@ -653,7 +741,7 @@ const lookupPriceService = async (query) => {
     params,
   );
   if (!rows.length) {
-    throw pricingError(404, "PRICE_NOT_FOUND", "No price found for this pack, currency and date");
+    throw httpError(404, "PRICE_NOT_FOUND", "No price found for this pack, currency and date");
   }
   return toPrice(rows[0], packType);
 };

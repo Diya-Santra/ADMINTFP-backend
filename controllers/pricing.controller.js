@@ -5,26 +5,7 @@ const {
   changePriceService,
   lookupPriceService,
 } = require("../services/pricing.services");
-
-// Who made the change, stored in created_by / updated_by.
-const actorOf = (req) => req.user.email || String(req.user.userId);
-
-// Turn service errors carrying a statusCode into JSON; pass the rest on.
-const handle = (fn, successCode = 200) => async (req, res, next) => {
-  try {
-    const data = await fn(req);
-    return res.status(successCode).json({ success: true, data });
-  } catch (error) {
-    if (error.statusCode) {
-      return res.status(error.statusCode).json({
-        success: false,
-        error: error.error,
-        message: error.message,
-      });
-    }
-    return next(error);
-  }
-};
+const { handle, actorOf } = require("./handle");
 
 const list = handle((req) => listPricingService({ date: req.query.date }));
 
@@ -36,7 +17,13 @@ const history = handle((req) =>
 
 const createPrice = handle(
   (req) =>
-    createPriceService(req.params.packType, req.params.packId, req.body || {}, actorOf(req)),
+    createPriceService(
+      req.params.packType,
+      req.params.packId,
+      req.body || {},
+      actorOf(req),
+      req.ip,
+    ),
   201,
 );
 
@@ -47,6 +34,7 @@ const changePrice = handle((req) =>
     req.params.priceId,
     req.body || {},
     actorOf(req),
+    req.ip,
   ),
 );
 

@@ -1,4 +1,6 @@
 const { getPool } = require("../config/db");
+const { httpError } = require("./errors");
+const { writeAuditLog, writeCreateLog, writeChangeLogs } = require("./audit.helpers");
 
 // Columns returned to the admin UI. `case_count` counts every case row that
 // points at the status (discontinued ones too): old cases still need a name.
@@ -15,17 +17,10 @@ const MAX_LABEL = 100;
 const MAX_CODE = 100;
 const MAX_SMALLINT = 32767;
 
-const statusError = (statusCode, error, message) => {
-  const err = new Error(message);
-  err.statusCode = statusCode;
-  err.error = error;
-  return err;
-};
-
 const pool = () => {
   const p = getPool();
   if (!p) {
-    throw statusError(503, "DB_UNAVAILABLE", "Database is not connected");
+    throw httpError(503, "DB_UNAVAILABLE", "Database is not connected");
   }
   return p;
 };
@@ -52,19 +47,24 @@ const toCaseStatus = (row) => ({
 
 const parseId = (id) => {
   const n = Number(id);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw statusError(400, "VALIDATION_ERROR", "Status id must be a positive integer");
+  if (!Number.isInteger(n) || n <= 0 || n > 2147483647) {
+    throw httpError(400, "VALIDATION_ERROR", "Status id must be a positive integer", "id");
   }
   return n;
 };
 
 const parseLabel = (label) => {
   if (typeof label !== "string" || !label.trim()) {
-    throw statusError(400, "VALIDATION_ERROR", "Label is required");
+    throw httpError(400, "VALIDATION_ERROR", "Label is required", "label");
   }
   const clean = label.trim().replace(/\s+/g, " ");
   if (clean.length > MAX_LABEL) {
-    throw statusError(400, "VALIDATION_ERROR", `Label must be at most ${MAX_LABEL} characters`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Label must be at most ${MAX_LABEL} characters`,
+      "label",
+    );
   }
   return clean;
 };
@@ -79,14 +79,20 @@ const codeFromLabel = (label) =>
 const parseCode = (code, label) => {
   const raw = code === undefined || code === null || code === "" ? codeFromLabel(label) : code;
   if (typeof raw !== "string" || !/^[a-z0-9]+(_[a-z0-9]+)*$/.test(raw)) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Code must be lower_snake_case (letters, digits and underscores)",
+      "code",
     );
   }
   if (raw.length > MAX_CODE) {
-    throw statusError(400, "VALIDATION_ERROR", `Code must be at most ${MAX_CODE} characters`);
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      `Code must be at most ${MAX_CODE} characters`,
+      "code",
+    );
   }
   return raw;
 };
@@ -95,10 +101,11 @@ const parseDisplayOrder = (value) => {
   if (value === null) return null;
   const n = Number(value);
   if (!Number.isInteger(n) || n < 0 || n > MAX_SMALLINT) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       `Display order must be an integer between 0 and ${MAX_SMALLINT}`,
+      "displayOrder",
     );
   }
   return n;
@@ -107,14 +114,14 @@ const parseDisplayOrder = (value) => {
 const parseDescription = (value) => {
   if (value === null) return null;
   if (typeof value !== "string") {
-    throw statusError(400, "VALIDATION_ERROR", "Description must be a string");
+    throw httpError(400, "VALIDATION_ERROR", "Description must be a string", "description");
   }
   return value.trim() || null;
 };
 
 const parseIsActive = (value) => {
   if (typeof value !== "boolean") {
-    throw statusError(400, "VALIDATION_ERROR", "isActive must be true or false");
+    throw httpError(400, "VALIDATION_ERROR", "isActive must be true or false", "isActive");
   }
   return value;
 };
@@ -129,7 +136,12 @@ const assertLabelFree = async (client, label, exceptId = null) => {
     [label, exceptId],
   );
   if (rows.length) {
-    throw statusError(409, "DUPLICATE_LABEL", `A case status named "${label}" already exists`);
+    throw httpError(
+      409,
+      "DUPLICATE_LABEL",
+      `A case status named "${label}" already exists`,
+      "label",
+    );
   }
 };
 
@@ -139,7 +151,12 @@ const assertCodeFree = async (client, code) => {
     [code],
   );
   if (rows.length) {
-    throw statusError(409, "DUPLICATE_CODE", `A case status with code "${code}" already exists`);
+    throw httpError(
+      409,
+      "DUPLICATE_CODE",
+      `A case status with code "${code}" already exists`,
+      "code",
+    );
   }
 };
 
@@ -147,9 +164,19 @@ const assertCodeFree = async (client, code) => {
 const mapUniqueViolation = (err) => {
   if (err.code === "23505") {
     if (/status_code/.test(err.constraint || "")) {
-      return statusError(409, "DUPLICATE_CODE", "A case status with this code already exists");
+      return httpError(
+        409,
+        "DUPLICATE_CODE",
+        "A case status with this code already exists",
+        "code",
+      );
     }
-    return statusError(409, "DUPLICATE_LABEL", "A case status with this name already exists");
+    return httpError(
+      409,
+      "DUPLICATE_LABEL",
+      "A case status with this name already exists",
+      "label",
+    );
   }
   return err;
 };
@@ -172,7 +199,7 @@ const withTransaction = async (fn) => {
 const fetchOne = async (client, id) => {
   const { rows } = await client.query(`${SELECT_STATUS} WHERE cs.status_id = $1`, [id]);
   if (!rows.length) {
-    throw statusError(404, "NOT_FOUND", `Case status ${id} not found`);
+    throw httpError(404, "NOT_FOUND", `Case status ${id} not found`);
   }
   return toCaseStatus(rows[0]);
 };
@@ -181,11 +208,14 @@ const fetchOne = async (client, id) => {
 // KEY SHARE lock on it) waits for us.
 const lockOne = async (client, id) => {
   const { rows } = await client.query(
-    "SELECT status_id, is_active FROM case_status WHERE status_id = $1 FOR UPDATE",
+    `SELECT status_id, label, status_code, description, display_order, is_active
+       FROM case_status
+      WHERE status_id = $1
+      FOR UPDATE`,
     [id],
   );
   if (!rows.length) {
-    throw statusError(404, "NOT_FOUND", `Case status ${id} not found`);
+    throw httpError(404, "NOT_FOUND", `Case status ${id} not found`);
   }
   return rows[0];
 };
@@ -211,7 +241,7 @@ const listCaseStatusesService = async ({ active } = {}) => {
 
 const getCaseStatusService = async (id) => fetchOne(pool(), parseId(id));
 
-const createCaseStatusService = async (body, actor) => {
+const createCaseStatusService = async (body, actor, ipAddress) => {
   const label = parseLabel(body.label);
   const code = parseCode(body.code, label);
   const displayOrder =
@@ -229,23 +259,43 @@ const createCaseStatusService = async (body, actor) => {
        RETURNING status_id`,
       [label, code, description, displayOrder, actor],
     );
-    return fetchOne(client, rows[0].status_id);
+    const statusId = rows[0].status_id;
+    await writeCreateLog(client, {
+      performedBy: actor,
+      tableName: "case_status",
+      recordId: statusId,
+      newRow: {
+        label,
+        status_code: code,
+        description,
+        display_order: displayOrder,
+        is_active: 1,
+      },
+      ipAddress,
+    });
+    return fetchOne(client, statusId);
   });
 };
 
 // Rename, change description or display order. The code is the stable key
 // other code relies on, so it cannot be changed here.
-const updateCaseStatusService = async (id, body, actor) => {
+const updateCaseStatusService = async (id, body, actor, ipAddress) => {
   const statusId = parseId(id);
 
   if (body.code !== undefined) {
-    throw statusError(400, "VALIDATION_ERROR", "Code cannot be changed after creation");
+    throw httpError(
+      400,
+      "VALIDATION_ERROR",
+      "Code cannot be changed after creation",
+      "code",
+    );
   }
   if (body.isActive !== undefined) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Use PATCH /:id/active to activate or deactivate a status",
+      "isActive",
     );
   }
 
@@ -265,15 +315,16 @@ const updateCaseStatusService = async (id, body, actor) => {
   if (body.displayOrder !== undefined) add("display_order", parseDisplayOrder(body.displayOrder));
 
   if (!sets.length) {
-    throw statusError(
+    throw httpError(
       400,
       "VALIDATION_ERROR",
       "Nothing to update: send label, description or displayOrder",
+      "body",
     );
   }
 
   return withTransaction(async (client) => {
-    await lockOne(client, statusId);
+    const oldRow = await lockOne(client, statusId);
     if (label !== undefined) await assertLabelFree(client, label, statusId);
 
     add("updated_by", actor);
@@ -283,11 +334,23 @@ const updateCaseStatusService = async (id, body, actor) => {
       `UPDATE case_status SET ${sets.join(", ")} WHERE status_id = $${params.length}`,
       params,
     );
+
+    const newRow = await lockOne(client, statusId);
+    await writeChangeLogs(client, {
+      performedBy: actor,
+      tableName: "case_status",
+      recordId: statusId,
+      actionType: "UPDATE",
+      oldRow,
+      newRow,
+      fields: ["label", "description", "display_order"],
+      ipAddress,
+    });
     return fetchOne(client, statusId);
   });
 };
 
-const setCaseStatusActiveService = async (id, body, actor) => {
+const setCaseStatusActiveService = async (id, body, actor, ipAddress) => {
   const statusId = parseId(id);
   const isActive = parseIsActive(body.isActive);
 
@@ -304,7 +367,7 @@ const setCaseStatusActiveService = async (id, body, actor) => {
         [statusId],
       );
       if (rows[0].n > 0) {
-        throw statusError(
+        throw httpError(
           409,
           "STATUS_IN_USE",
           `Cannot deactivate: ${rows[0].n} case(s) use this status`,
@@ -326,6 +389,17 @@ const setCaseStatusActiveService = async (id, body, actor) => {
         [actor, statusId],
       );
     }
+
+    await writeAuditLog(client, {
+      performedBy: actor,
+      tableName: "case_status",
+      recordId: statusId,
+      actionType: isActive ? "ACTIVATE" : "DEACTIVATE",
+      fieldChanged: "is_active",
+      oldValue: current.is_active,
+      newValue: isActive ? 1 : 0,
+      ipAddress,
+    });
     return fetchOne(client, statusId);
   });
 };

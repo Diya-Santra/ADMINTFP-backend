@@ -14,6 +14,7 @@ const taskTemplateRoutes = require("./routes/taskTemplate");
 const roleRoutes = require("./routes/role");
 const pricingRoutes = require("./routes/pricing");
 const userRoutes = require("./routes/users");
+const auditLogRoutes = require("./routes/auditLog");
 
 const app = express();
 
@@ -152,6 +153,7 @@ app.use("/api/admin/task-templates", taskTemplateRoutes);
 app.use("/api/admin/roles", roleRoutes);
 app.use("/api/admin/pricing", pricingRoutes);
 app.use("/api/admin/users", userRoutes);
+app.use("/api/admin/audit-logs", auditLogRoutes);
 
 app.use((req, res) => {
   res.status(404).json({
@@ -164,6 +166,15 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   if (res.headersSent) {
     return next(err);
+  }
+
+  if (err.type === "entity.parse.failed") {
+    return res.status(400).json({
+      success: false,
+      error: "VALIDATION_ERROR",
+      message: "Request body is not valid JSON",
+      fields: { body: "Request body is not valid JSON" },
+    });
   }
 
   logger.error({

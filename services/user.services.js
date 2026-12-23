@@ -92,7 +92,7 @@ const findNeedsReassigning = async (db, userId = null) => {
 };
 
 const listNeedsReassigningService = async ({ userId } = {}) => {
-  const id = userId === undefined || userId === "" ? null : parseUserId(userId);
+  const id = userId === undefined || userId === "" ? null : parseUserId(userId, "userId");
   const { cases, tasks } = await findNeedsReassigning(pool(), id);
   return { counts: { cases: cases.length, tasks: tasks.length }, cases, tasks };
 };

@@ -5,26 +5,7 @@ const {
   updateTaskTemplateService,
   setTaskTemplateActiveService,
 } = require("../services/taskTemplate.services");
-
-// Who made the change, stored in created_by / updated_by / discontinued_by.
-const actorOf = (req) => req.user.email || String(req.user.userId);
-
-// Turn service errors carrying a statusCode into JSON; pass the rest on.
-const handle = (fn, successCode = 200) => async (req, res, next) => {
-  try {
-    const data = await fn(req);
-    return res.status(successCode).json({ success: true, data });
-  } catch (error) {
-    if (error.statusCode) {
-      return res.status(error.statusCode).json({
-        success: false,
-        error: error.error,
-        message: error.message,
-      });
-    }
-    return next(error);
-  }
-};
+const { handle, actorOf } = require("./handle");
 
 // ?active=true | false; anything else lists all.
 const parseActiveFilter = (value) => {
@@ -40,16 +21,16 @@ const list = handle((req) =>
 const getOne = handle((req) => getTaskTemplateService(req.params.id));
 
 const create = handle(
-  (req) => createTaskTemplateService(req.body || {}, actorOf(req)),
+  (req) => createTaskTemplateService(req.body || {}, actorOf(req), req.ip),
   201,
 );
 
 const update = handle((req) =>
-  updateTaskTemplateService(req.params.id, req.body || {}, actorOf(req)),
+  updateTaskTemplateService(req.params.id, req.body || {}, actorOf(req), req.ip),
 );
 
 const setActive = handle((req) =>
-  setTaskTemplateActiveService(req.params.id, req.body || {}, actorOf(req)),
+  setTaskTemplateActiveService(req.params.id, req.body || {}, actorOf(req), req.ip),
 );
 
 const deleteNotAllowed = (req, res) =>
